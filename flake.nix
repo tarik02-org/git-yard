@@ -100,6 +100,7 @@
         {
           playground = app (script "git-yard-playground" "playground.sh" [ ]);
           record = app (script "git-yard-record" "record.sh" [ pkgs.vhs ]);
+          attach = app (script "git-yard-attach" "attach.sh" [ pkgs.gnused ]);
         }
       );
 

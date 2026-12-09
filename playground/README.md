@@ -20,4 +20,11 @@ What is in it:
 
 ## Recordings
 
-Tapes are [VHS](https://github.com/charmbracelet/vhs) scripts in `demo/`. `record` runs one in a fresh world and writes the outputs it names (GIF, WebM) to the directory given. To show a change in a pull request, write or edit a tape next to it and attach what it records.
+Tapes are [VHS](https://github.com/charmbracelet/vhs) scripts in `demo/`. `record` runs one in a fresh world and writes the outputs it names (GIF, WebM) to the directory given. To show a change in a pull request, write or edit a tape next to it, record it, and attach what it records:
+
+```sh
+nix run .#record -- playground/demo/pick.tape out/
+nix run .#attach -- pr-6 out/pick.gif out/pick.webm
+```
+
+`attach` pushes the files to the `recordings` branch, which holds only recordings and is never merged, and prints Markdown for the pull request: an inline GIF and a link to the video.
