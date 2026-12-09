@@ -7,7 +7,14 @@ Pick and clean up Git worktrees across projects.
 
 ## Installation
 
-Prebuilt archives for Linux x86_64/ARM64 (static) and macOS Apple Silicon are attached to [GitHub releases](https://github.com/tarik02-org/git-yard/releases); [nightlies](https://github.com/tarik02-org/git-yard/releases) are marked as prereleases. Until the first release is published, install with Nix or Cargo:
+Prebuilt archives for Linux x86_64/ARM64 (static) and macOS Apple Silicon are attached to [GitHub releases](https://github.com/tarik02-org/git-yard/releases). Every push to `master` also publishes a nightly prerelease, versioned ahead of the last release (`v0.1.1-nightly.<time>`; the newest ten are kept), and every pull request from this repository a `pr-N` prerelease, replaced on each push and removed when it closes. With mise:
+
+```toml
+[tools."github:tarik02-org/git-yard"]
+version = "latest"
+prerelease = true     # nightlies
+version_prefix = "v"  # never a pr-N build
+``` Until the first release is published, install with Nix or Cargo:
 
 ```sh
 nix profile add github:tarik02-org/git-yard
