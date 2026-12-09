@@ -115,6 +115,10 @@ pub struct PickApp<C: Control> {
     discovered: HashSet<Option<String>>,
     /// The project being cloned.
     pub cloning: Option<String>,
+    /// Open the only row as soon as it is the only one (`--select-1`).
+    pub select_1: bool,
+    /// Whether `select_1` started a clone already.
+    cloned: bool,
     pub toast: Toast,
     pub now: Timestamp,
     pub list_area: Rect,
@@ -176,6 +180,8 @@ impl<C: Control> PickApp<C> {
             discovery_done: false,
             discovered: HashSet::new(),
             cloning: None,
+            select_1: false,
+            cloned: false,
             toast: Toast::default(),
             now: now(),
             list_area: Rect::default(),
@@ -894,6 +900,25 @@ impl<C: Control> App for PickApp<C> {
         self.track_hover();
     }
 
+    fn finished(&mut self) -> Option<Option<Choice>> {
+        if !self.select_1 {
+            return None;
+        }
+        self.refresh();
+        match self.results.as_slice() {
+            [Hit::Item(index)] => {
+                let key = self.items[*index].key.clone();
+                self.cursor_key = Some(key.clone());
+                self.choose(Some(key), Action::Open, false, None).map(Some)
+            }
+            [] if !self.cloned && self.clone_offer().is_some() => {
+                self.cloned = self.start_clone();
+                None
+            }
+            _ => None,
+        }
+    }
+
     fn wake_at(&self) -> Option<Instant> {
         let refresh = self.refresh_at.map(|at| at + REFRESH_DELAY);
         let hover = self.hover_at.map(|at| at + HOVER_DELAY);
@@ -1068,5 +1093,19 @@ mod tests {
             panic!("enter did not choose");
         };
         assert_eq!(choice.project.host.as_deref(), Some("box"));
+    }
+
+    #[test]
+    fn select_1_opens_the_only_row_once_it_is_the_only_one() {
+        let mut app = app(vec![listing("a", &[("feat-x", 10)])], "feat");
+        app.select_1 = true;
+        app.apply(listed(listing("b", &[("feat-y", 20)])));
+        assert!(app.finished().is_none(), "two rows match");
+        app.query = Input::new("feat-x".into());
+        app.query_changed();
+        let Some(Some(choice)) = app.finished() else {
+            panic!("the only row was not opened");
+        };
+        assert_eq!(choice.project.label, "a");
     }
 }

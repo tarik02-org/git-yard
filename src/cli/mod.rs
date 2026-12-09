@@ -86,6 +86,11 @@ enum Command {
         /// chosen in the picker.
         #[arg(long, conflicts_with_all = ["tmux", "command"])]
         open: Option<String>,
+        /// Open the only row the search leaves as soon as it is the only
+        /// one, and clone the project a link names if no machine has it:
+        /// `git-yard pick -1 --open code <link to a merge request>`.
+        #[arg(short = '1', long)]
+        select_1: bool,
         /// Command to run in the worktree instead of printing its path;
         /// `{path}`, `{project}` and `{branch}` are replaced.
         #[arg(last = true)]
@@ -210,6 +215,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
             tmux,
             json,
             open,
+            select_1,
             command,
         } => pick::run(
             &Session::new(config, cli.no_cache, &[])?,
@@ -217,6 +223,7 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
             tmux,
             json,
             open,
+            select_1,
             command,
         ),
         Command::Serve => serve::run(&Session::new(config, cli.no_cache, &[])?),

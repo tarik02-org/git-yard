@@ -50,6 +50,7 @@ pub(crate) fn run(
     tmux: bool,
     json: bool,
     open: Option<String>,
+    select_1: bool,
     command: Vec<String>,
 ) -> Result<ExitCode> {
     let pick = &session.config.pick;
@@ -105,6 +106,7 @@ pub(crate) fn run(
         cache.picks.clone(),
         query,
     );
+    app.select_1 = select_1;
     let result = event_loop::run(&mut screen, &input, &events, &signals.events, &mut app);
     drop(input);
     drop(screen);
