@@ -4,6 +4,7 @@
 //! updates never opens a row the user did not see.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -17,7 +18,8 @@ use tui_input::backend::crossterm::EventHandler;
 
 use crate::core::config::Config;
 use crate::core::ids::{Timestamp, now};
-use crate::git::remote::{Forge, project_forge};
+use crate::git::remote::{self, Forge, project_forge};
+use crate::pick::clone;
 use crate::pick::engine::{Control, Event};
 use crate::pick::forge::{Details, Request, Requests};
 use crate::pick::hosts::{HostState, Update};
@@ -51,6 +53,17 @@ pub struct Choice {
     /// The opener chosen from the menu; `None` leaves it to the command
     /// line.
     pub opener: Option<String>,
+}
+
+/// A project a link names that no host has: Enter clones it.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CloneOffer {
+    pub identity: String,
+    pub url: String,
+    /// Where it is cloned; `None` is this machine.
+    pub host: Option<String>,
+    /// Main worktree of a project with the same owner there.
+    pub like: Option<PathBuf>,
 }
 
 /// The openers offered for the row under the cursor.
@@ -98,6 +111,10 @@ pub struct PickApp<C: Control> {
     pub querying: HashSet<String>,
     pub errors: Vec<String>,
     pub discovery_done: bool,
+    /// Machines whose discovery finished; `None` is this one.
+    discovered: HashSet<Option<String>>,
+    /// The project being cloned.
+    pub cloning: Option<String>,
     pub toast: Toast,
     pub now: Timestamp,
     pub list_area: Rect,
@@ -157,6 +174,8 @@ impl<C: Control> PickApp<C> {
             querying: HashSet::new(),
             errors: Vec::new(),
             discovery_done: false,
+            discovered: HashSet::new(),
+            cloning: None,
             toast: Toast::default(),
             now: now(),
             list_area: Rect::default(),
@@ -198,6 +217,7 @@ impl<C: Control> PickApp<C> {
                 if host.is_none() {
                     self.discovery_done = true;
                 }
+                self.discovered.insert(host.clone());
                 let vanished: Vec<ProjectKey> = self
                     .listings
                     .keys()
@@ -248,6 +268,22 @@ impl<C: Control> PickApp<C> {
                 let key = (identity, number);
                 self.loading.remove(&key);
                 self.details.insert(key, result);
+            }
+            Event::Cloned { identity, result } => {
+                if self.cloning.as_ref() == Some(&identity) {
+                    self.cloning = None;
+                }
+                match result {
+                    Ok(path) => {
+                        self.toast.say(format!("cloned into {}", path.display()));
+                        // Load the requests a link may name.
+                        self.refresh_at = Some(Instant::now());
+                    }
+                    Err(error) => {
+                        self.toast.say(format!("clone failed: {error}"));
+                        self.errors.push(format!("clone {identity}: {error}"));
+                    }
+                }
             }
         }
     }
@@ -351,7 +387,10 @@ impl<C: Control> PickApp<C> {
             Some(scope) => vec![scope.clone()],
             None if self.query.value().trim().is_empty() => Vec::new(),
             None if query.link.is_some() => {
-                let link = query.link.as_ref().map_or("", |link| link.identity.as_str());
+                let link = query
+                    .link
+                    .as_ref()
+                    .map_or("", |link| link.identity.as_str());
                 self.groups
                     .iter()
                     .filter(|group| group.identity.eq_ignore_ascii_case(link))
@@ -364,11 +403,13 @@ impl<C: Control> PickApp<C> {
                 .groups
                 .iter()
                 .filter(|group| {
-                    self.projects_of(&group.identity).first().is_some_and(|project| {
-                        project_forge(&project.remotes).is_some_and(|forge| {
-                            query.numbers.iter().all(|named| named.kind == forge.kind)
+                    self.projects_of(&group.identity)
+                        .first()
+                        .is_some_and(|project| {
+                            project_forge(&project.remotes).is_some_and(|forge| {
+                                query.numbers.iter().all(|named| named.kind == forge.kind)
+                            })
                         })
-                    })
                 })
                 .map(|group| group.identity.to_string())
                 .collect(),
@@ -431,6 +472,68 @@ impl<C: Control> PickApp<C> {
             .take(REFRESH_TOP)
             .map(|group| group.identity.to_string())
             .collect()
+    }
+
+    /// The clone a link in the search offers: a project no machine has,
+    /// once the one it would be cloned on has listed all of its own.
+    pub fn clone_offer(&self) -> Option<CloneOffer> {
+        if self.scope.is_some() || self.cloning.is_some() {
+            return None;
+        }
+        let link = Query::parse(self.query.value()).link?;
+        if self
+            .groups
+            .iter()
+            .any(|group| group.identity.eq_ignore_ascii_case(&link.identity))
+        {
+            return None;
+        }
+        let host = self.config.pick.primary_host.clone();
+        if let Some(name) = &host
+            && self.hosts.get(name) != Some(&HostState::Ready)
+        {
+            return None;
+        }
+        if !self.discovered.contains(&host) {
+            return None;
+        }
+        let forge = remote::forge("origin", &link.clone_url)?;
+        let like = self
+            .listings
+            .values()
+            .filter(|listing| listing.project.host == host)
+            .filter(|listing| {
+                project_forge(&listing.project.remotes)
+                    .is_some_and(|other| clone::is_sibling(&forge, &other))
+            })
+            .map(|listing| listing.project.main_path.as_path().to_path_buf())
+            .min();
+        Some(CloneOffer {
+            identity: link.identity,
+            url: link.clone_url,
+            host,
+            like,
+        })
+    }
+
+    fn start_clone(&mut self) -> bool {
+        let Some(offer) = self.clone_offer() else {
+            return false;
+        };
+        if self
+            .control
+            .clone_project(&offer.identity, &offer.url, offer.like.as_deref())
+        {
+            self.toast.say(format!(
+                "cloning {} on {}…",
+                offer.identity,
+                offer.host.as_deref().unwrap_or("this machine")
+            ));
+            self.cloning = Some(offer.identity);
+        } else {
+            self.toast.say("could not start the clone");
+        }
+        true
     }
 
     /// Notes which row the cursor rests on; the forge is asked about it
@@ -670,6 +773,9 @@ impl<C: Control> PickApp<C> {
         let page = usize::from(self.list_area.height.max(1)) as isize;
         match key.code {
             KeyCode::Enter => {
+                if self.results.is_empty() && self.start_clone() {
+                    return Flow::Continue;
+                }
                 if let Some(choice) = self.choose(self.cursor_key.clone(), Action::Open, alt, None)
                 {
                     return Flow::Exit(Some(choice));
@@ -813,6 +919,8 @@ impl<C: Control> App for PickApp<C> {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use ratatui::crossterm::event::{KeyEventKind, KeyEventState};
 
     use super::*;
@@ -830,6 +938,9 @@ mod tests {
         }
         fn query_details(&self, _: &str, _: &Forge, _: u64) -> bool {
             false
+        }
+        fn clone_project(&self, _: &str, _: &str, _: Option<&Path>) -> bool {
+            true
         }
     }
 

@@ -85,6 +85,13 @@ pub(crate) fn run(session: &Session) -> Result<ExitCode> {
             Method::Requests { identity, forge } => {
                 engine.query_upstream(identity, forge);
             }
+            Method::Clone {
+                identity,
+                url,
+                like,
+            } => {
+                engine.start_clone(identity, url, like);
+            }
             Method::Details {
                 identity,
                 forge,

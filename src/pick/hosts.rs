@@ -5,6 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -294,6 +295,29 @@ impl Hosts {
                 .is_ok()
     }
 
+    /// Asks a host to clone a project. Returns whether it was asked.
+    pub fn clone_project(
+        &self,
+        host: &str,
+        identity: &str,
+        url: &str,
+        like: Option<&Path>,
+    ) -> bool {
+        let Some(connection) = self.ready(host) else {
+            return false;
+        };
+        connection
+            .call(
+                connection.next.fetch_add(1, Ordering::Relaxed),
+                Method::Clone {
+                    identity: identity.to_owned(),
+                    url: url.to_owned(),
+                    like: like.map(Path::to_path_buf),
+                },
+            )
+            .is_ok()
+    }
+
     /// Asks a host about one request. Returns whether it was asked.
     pub fn query_details(&self, host: &str, identity: &str, forge: &Forge, number: u64) -> bool {
         let Some(connection) = self.ready(host) else {
@@ -374,15 +398,15 @@ impl Drop for Hosts {
 pub struct Sources {
     pub engine: Engine,
     pub hosts: Hosts,
-    /// `pick.forge_host`.
-    pub forge_host: Option<String>,
+    /// `pick.primary_host`.
+    pub primary_host: Option<String>,
 }
 
 impl Sources {
     /// The host whose forge CLIs answer about a project: the configured
     /// one, else the project's own. `None` is this machine.
-    fn forge_host<'a>(&'a self, project: Option<&'a Project>) -> Option<&'a str> {
-        self.forge_host
+    fn primary_host<'a>(&'a self, project: Option<&'a Project>) -> Option<&'a str> {
+        self.primary_host
             .as_deref()
             .or_else(|| project.and_then(|project| project.host.as_deref()))
     }
@@ -399,7 +423,7 @@ impl Control for Sources {
     /// Requests belong to the upstream, so any machine signed in to the
     /// forge can answer. One that cannot be asked leaves it to this one.
     fn query_requests(&self, project: &Project) -> bool {
-        if let Some(host) = self.forge_host(Some(project))
+        if let Some(host) = self.primary_host(Some(project))
             && let Some(forge) = project_forge(&project.remotes)
             && self.hosts.ready(host).is_some()
         {
@@ -409,11 +433,19 @@ impl Control for Sources {
     }
 
     fn query_details(&self, identity: &str, forge: &Forge, number: u64) -> bool {
-        if let Some(host) = self.forge_host(None)
+        if let Some(host) = self.primary_host(None)
             && self.hosts.query_details(host, identity, forge, number)
         {
             return true;
         }
         self.engine.query_details(identity, forge, number)
+    }
+
+    /// Clones go to the primary host, or here without one.
+    fn clone_project(&self, identity: &str, url: &str, like: Option<&Path>) -> bool {
+        match &self.primary_host {
+            Some(host) => self.hosts.clone_project(host, identity, url, like),
+            None => self.engine.clone_project(identity, url, like),
+        }
     }
 }

@@ -172,7 +172,10 @@ esac
         {
             assert_eq!(host.as_deref(), Some("box"));
             match *event {
-                Event::Requests { identity: got, result } => {
+                Event::Requests {
+                    identity: got,
+                    result,
+                } => {
                     assert_eq!(got, identity);
                     requests = Some(result.unwrap());
                 }
@@ -189,4 +192,99 @@ esac
     assert_eq!(requests.items[0].number, 581);
     assert_eq!(requests.items[0].branch, "perf/x");
     assert_eq!(details.unwrap().base.as_deref(), Some("main"));
+}
+
+#[test]
+fn a_host_clones_a_project_next_to_one_of_the_same_owner() {
+    let env = Env::new();
+    // An upstream the forge URL is rewritten to, outside the roots.
+    let upstream = env.dir.path().join("upstream/new.git");
+    fs::create_dir_all(&upstream).unwrap();
+    env.git(&upstream, &["init", "-q", "-b", "main"]);
+    env.commit(&upstream, "README", "new\n");
+    let sibling = env.root.join("g/old/old");
+    fs::create_dir_all(sibling.parent().unwrap()).unwrap();
+    fs::rename(env.repo("old"), &sibling).unwrap();
+
+    let config = env.dir.path().join("config.toml");
+    fs::write(&config, format!("roots = [{:?}]\n", env.root)).unwrap();
+    let pick = Pick {
+        hosts: vec!["box".into()],
+        connect: [
+            "env".to_owned(),
+            "GIT_CONFIG_GLOBAL=/dev/null".to_owned(),
+            "GIT_CONFIG_NOSYSTEM=1".to_owned(),
+            "GIT_CONFIG_COUNT=1".to_owned(),
+            format!(
+                "GIT_CONFIG_KEY_0=url.{}/.insteadOf",
+                upstream.parent().unwrap().display()
+            ),
+            "GIT_CONFIG_VALUE_0=git@gitlab.com:g/".to_owned(),
+            env!("CARGO_BIN_EXE_git-yard").to_owned(),
+            "--config".to_owned(),
+            config.to_str().unwrap().to_owned(),
+            "serve".to_owned(),
+        ]
+        .to_vec(),
+        ..Pick::default()
+    };
+    let (updates, events) = unbounded();
+    let hosts = Hosts::connect(&pick, &updates);
+    loop {
+        match events.recv_timeout(Duration::from_secs(30)).unwrap() {
+            Update::Host {
+                state: HostState::Ready,
+                ..
+            } => break,
+            Update::Host {
+                state: HostState::Failed(error),
+                ..
+            } => panic!("{error}"),
+            _ => {}
+        }
+    }
+    assert!(hosts.clone_project(
+        "box",
+        "gitlab.com/g/new",
+        "git@gitlab.com:g/new.git",
+        Some(&sibling)
+    ));
+    let dest = env.root.join("g/new/new");
+    let mut listed = false;
+    loop {
+        let Update::Event { event, .. } = events.recv_timeout(Duration::from_secs(30)).unwrap()
+        else {
+            continue;
+        };
+        match *event {
+            Event::Listed(listing) if listing.project.main_path.as_path() == dest => listed = true,
+            Event::Cloned { identity, result } => {
+                assert_eq!(identity, "gitlab.com/g/new");
+                assert_eq!(result.unwrap(), dest);
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(listed, "the clone is listed before it is reported");
+    assert!(dest.join("README").is_file());
+
+    // A second clone into the same place fails and leaves the first.
+    assert!(hosts.clone_project(
+        "box",
+        "gitlab.com/g/new",
+        "git@gitlab.com:g/new.git",
+        Some(&sibling)
+    ));
+    loop {
+        let Update::Event { event, .. } = events.recv_timeout(Duration::from_secs(30)).unwrap()
+        else {
+            continue;
+        };
+        if let Event::Cloned { result, .. } = *event {
+            assert!(result.unwrap_err().contains("already exists"));
+            break;
+        }
+    }
+    assert!(dest.join("README").is_file());
 }

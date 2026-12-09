@@ -16,7 +16,8 @@ pub struct Number {
 pub struct Link {
     /// The project's identity, as clones of it share.
     pub identity: String,
-    /// What to clone it from.
+    /// What to clone it from: the clone URL as given, or SSH for a page,
+    /// as forge CLIs set up Git to use.
     pub clone_url: String,
     pub request: Option<Number>,
 }
@@ -97,7 +98,7 @@ fn link(word: &str) -> Option<Link> {
     }])?;
     let request = request.filter(|request| request.kind == forge.kind);
     let clone_url = if web {
-        format!("https://{}/{}/{}.git", forge.host, forge.owner, forge.name)
+        format!("git@{}:{}/{}.git", forge.host, forge.owner, forge.name)
     } else {
         url
     };
@@ -176,7 +177,7 @@ mod tests {
         assert_eq!(mr.identity, "gitlab.com/broken-build-net/velocity-charts");
         assert_eq!(
             mr.clone_url,
-            "https://gitlab.com/broken-build-net/velocity-charts.git"
+            "git@gitlab.com:broken-build-net/velocity-charts.git"
         );
         assert_eq!(
             mr.request,
@@ -192,8 +193,13 @@ mod tests {
         assert_eq!(pr.identity, "github.com/o/r");
         assert_eq!(pr.request.unwrap().number, 12);
 
-        let tree = Query::parse("https://github.com/o/r/tree/main").link.unwrap();
-        assert_eq!((tree.identity.as_str(), tree.request), ("github.com/o/r", None));
+        let tree = Query::parse("https://github.com/o/r/tree/main")
+            .link
+            .unwrap();
+        assert_eq!(
+            (tree.identity.as_str(), tree.request),
+            ("github.com/o/r", None)
+        );
 
         let nested = Query::parse("https://gitlab.com/g/sub/r").link.unwrap();
         assert_eq!(nested.identity, "gitlab.com/g/sub/r");

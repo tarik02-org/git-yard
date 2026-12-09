@@ -1,4 +1,5 @@
 pub mod cache;
+pub mod clone;
 pub mod engine;
 pub mod forge;
 pub mod hosts;

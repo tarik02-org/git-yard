@@ -1,6 +1,8 @@
 //! What a picker and `git-yard serve` on another machine say to each
 //! other: one JSON document per line, calls one way, messages the other.
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 
 use crate::git::remote::Forge;
@@ -37,6 +39,12 @@ pub enum Method {
     /// Lists an upstream's open requests with this host's forge CLIs.
     /// Answered by a `requests` event, unless already asked this session.
     Requests { identity: String, forge: Forge },
+    /// Clones a project. Answered by a `cloned` event.
+    Clone {
+        identity: String,
+        url: String,
+        like: Option<PathBuf>,
+    },
     /// Loads one request. Answered by a `details` event.
     Details {
         identity: String,

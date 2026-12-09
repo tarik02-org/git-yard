@@ -98,7 +98,7 @@ pub(crate) fn run(
         Sources {
             engine,
             hosts,
-            forge_host: pick.forge_host.clone(),
+            primary_host: pick.primary_host.clone(),
         },
         std::mem::take(&mut cache.listings),
         std::mem::take(&mut cache.requests),

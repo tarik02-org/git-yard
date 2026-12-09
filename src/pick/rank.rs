@@ -593,9 +593,18 @@ mod tests {
         let none = HashMap::new();
         let picks = BTreeMap::new();
 
-        assert_eq!(rank(&items, "!581", None, &picks, &none), ["g/charts perf/x"]);
-        assert_eq!(rank(&items, "charts !581", None, &picks, &none), ["g/charts perf/x"]);
-        assert_eq!(rank(&items, "api !581", None, &picks, &none), Vec::<String>::new());
+        assert_eq!(
+            rank(&items, "!581", None, &picks, &none),
+            ["g/charts perf/x"]
+        );
+        assert_eq!(
+            rank(&items, "charts !581", None, &picks, &none),
+            ["g/charts perf/x"]
+        );
+        assert_eq!(
+            rank(&items, "api !581", None, &picks, &none),
+            Vec::<String>::new()
+        );
         assert_eq!(
             rank(
                 &items,

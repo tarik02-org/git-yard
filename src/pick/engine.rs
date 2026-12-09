@@ -3,7 +3,7 @@
 
 use std::collections::HashSet;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
@@ -19,6 +19,7 @@ use crate::git::open::Registry;
 use crate::git::process::Supervisor;
 use crate::git::remote::{Forge, project_forge};
 
+use super::clone;
 use super::forge::{self, Details, Requests};
 use super::listing::{Listing, Project, list_project};
 
@@ -47,6 +48,11 @@ pub enum Event {
         identity: String,
         number: u64,
         result: Result<Details, String>,
+    },
+    /// A clone finished: where it went, after the `Listed` of it.
+    Cloned {
+        identity: String,
+        result: Result<PathBuf, String>,
     },
 }
 
@@ -228,6 +234,44 @@ impl Engine {
         self.shared.relist(repo);
     }
 
+    /// Clones a project in the background, next to `like` if given.
+    pub fn start_clone(&self, identity: String, url: String, like: Option<PathBuf>) -> bool {
+        let shared = self.shared.clone();
+        thread::spawn(move || {
+            let result = clone::destination(
+                &url,
+                like.as_deref(),
+                &shared.roots,
+                &shared.config.pick.clone_path,
+            )
+            .and_then(|dest| {
+                clone::clone(&shared.supervisor, &url, &dest)?;
+                Ok(dest)
+            });
+            let result = match result {
+                Ok(dest) => {
+                    let root = shared
+                        .roots
+                        .iter()
+                        .find(|root| dest.starts_with(root))
+                        .or(shared.roots.first())
+                        .cloned()
+                        .unwrap_or_default();
+                    match std::fs::canonicalize(dest.join(".git")) {
+                        Ok(common_dir) => {
+                            shared.list(&FoundRepo { common_dir, root });
+                            Ok(dest)
+                        }
+                        Err(error) => Err(format!("reading the clone: {error}")),
+                    }
+                }
+                Err(error) => Err(format!("{error:#}")),
+            };
+            shared.send(Event::Cloned { identity, result });
+        });
+        true
+    }
+
     /// Refreshes the open requests of an upstream this machine may not
     /// have a clone of, for a picker elsewhere. Returns whether a query
     /// was queued.
@@ -255,6 +299,9 @@ pub trait Control {
     /// Loads what the forge knows about one request. Returns whether a
     /// query was queued.
     fn query_details(&self, identity: &str, forge: &Forge, number: u64) -> bool;
+    /// Clones a project named by a link, next to `like` if given. Returns
+    /// whether the clone started; a `cloned` event follows.
+    fn clone_project(&self, identity: &str, url: &str, like: Option<&Path>) -> bool;
 }
 
 impl Control for Engine {
@@ -280,10 +327,12 @@ impl Control for Engine {
             return false;
         }
         // A project on another host has no directory or repository here.
-        let at = project
-            .host
-            .is_none()
-            .then(|| (project.main_path.as_path().to_path_buf(), project.repo.clone()));
+        let at = project.host.is_none().then(|| {
+            (
+                project.main_path.as_path().to_path_buf(),
+                project.repo.clone(),
+            )
+        });
         let query = Query::Requests {
             identity: project.identity(),
             forge,
@@ -299,5 +348,13 @@ impl Control for Engine {
             number,
         };
         self.forge_tx.send(query).is_ok()
+    }
+
+    fn clone_project(&self, identity: &str, url: &str, like: Option<&Path>) -> bool {
+        self.start_clone(
+            identity.to_owned(),
+            url.to_owned(),
+            like.map(Path::to_path_buf),
+        )
     }
 }

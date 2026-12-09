@@ -137,6 +137,7 @@ fn footer_line<C: Control>(app: &PickApp<C>) -> Line<'static> {
         .last()
         .map(|error| format!(" · last error: {error}"));
     let keys = match app.selected() {
+        None if app.clone_offer().is_some() => "enter clone · esc back",
         Some(Hit::Group(_)) => "enter project · esc back",
         _ if app.config.pick.hosts.is_empty() => {
             "enter open · ctrl-x open with · alt-enter print path · ctrl-o new branch · tab project · esc back"
@@ -182,6 +183,26 @@ fn group_info(group: &Group) -> String {
 }
 
 fn draw_list<C: Control>(app: &mut PickApp<C>, frame: &mut Frame, area: Rect) {
+    if app.results.is_empty() {
+        app.drawn.clear();
+        let line = if let Some(identity) = &app.cloning {
+            Line::from(format!("cloning {identity}…")).cyan()
+        } else if let Some(offer) = app.clone_offer() {
+            let place = match (&offer.like, &offer.host) {
+                (Some(like), host) => format!(" next to {} on {}", like.display(), host_name(host)),
+                (None, host) => format!(" on {}", host_name(host)),
+            };
+            Line::from(vec![
+                Span::from("+ ").green().bold(),
+                Span::from(format!("clone {}", offer.identity)).bold(),
+                Span::from(place).dim(),
+            ])
+        } else {
+            Line::default()
+        };
+        frame.render_widget(Paragraph::new(line), area);
+        return;
+    }
     let height = usize::from(area.height);
     app.offset = follow(app.offset, app.cursor, height, app.results.len(), 0);
     let start = app.offset.min(app.results.len());
