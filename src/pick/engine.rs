@@ -51,7 +51,12 @@ pub enum Event {
 }
 
 enum Query {
-    Requests(Project),
+    Requests {
+        identity: String,
+        forge: Forge,
+        /// Main worktree and repository, for a project on this machine.
+        at: Option<(PathBuf, RepoKey)>,
+    },
     Details {
         identity: String,
         forge: Forge,
@@ -178,21 +183,20 @@ impl Engine {
                 let shared = forge_shared;
                 for query in forge_rx {
                     shared.send(match query {
-                        Query::Requests(project) => {
-                            let Some(forge) = project_forge(&project.remotes) else {
-                                continue;
-                            };
-                            let result = forge::fetch(&shared.supervisor, &project, &forge)
+                        Query::Requests {
+                            identity,
+                            forge,
+                            at,
+                        } => {
+                            let at = at.as_ref().map(|(dir, repo)| (dir.as_path(), repo));
+                            let result = forge::fetch(&shared.supervisor, &forge, at)
                                 .map(|items| Requests {
                                     forge,
                                     fetched_at: now(),
                                     items,
                                 })
                                 .map_err(|error| format!("{error:#}"));
-                            Event::Requests {
-                                identity: project.identity(),
-                                result,
-                            }
+                            Event::Requests { identity, result }
                         }
                         Query::Details {
                             identity,
@@ -223,6 +227,22 @@ impl Engine {
     pub fn relist(&self, repo: &RepoKey) {
         self.shared.relist(repo);
     }
+
+    /// Refreshes the open requests of an upstream this machine may not
+    /// have a clone of, for a picker elsewhere. Returns whether a query
+    /// was queued.
+    pub fn query_upstream(&self, identity: String, forge: Forge) -> bool {
+        let mut queried = self.queried.lock().unwrap_or_else(PoisonError::into_inner);
+        if !queried.insert(identity.clone()) {
+            return false;
+        }
+        let query = Query::Requests {
+            identity,
+            forge,
+            at: None,
+        };
+        self.forge_tx.send(query).is_ok()
+    }
 }
 
 /// What the picker asks of its engine.
@@ -252,14 +272,24 @@ impl Control for Engine {
     }
 
     fn query_requests(&self, project: &Project) -> bool {
-        if project_forge(&project.remotes).is_none() {
+        let Some(forge) = project_forge(&project.remotes) else {
             return false;
-        }
+        };
         let mut queried = self.queried.lock().unwrap_or_else(PoisonError::into_inner);
         if !queried.insert(project.identity()) {
             return false;
         }
-        self.forge_tx.send(Query::Requests(project.clone())).is_ok()
+        // A project on another host has no directory or repository here.
+        let at = project
+            .host
+            .is_none()
+            .then(|| (project.main_path.as_path().to_path_buf(), project.repo.clone()));
+        let query = Query::Requests {
+            identity: project.identity(),
+            forge,
+            at,
+        };
+        self.forge_tx.send(query).is_ok()
     }
 
     fn query_details(&self, identity: &str, forge: &Forge, number: u64) -> bool {

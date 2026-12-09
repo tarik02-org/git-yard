@@ -49,6 +49,9 @@ pub struct Pick {
     pub post_create: Option<String>,
     /// SSH destinations whose projects join the picker.
     pub hosts: Vec<String>,
+    /// The host whose `gh` and `glab` answer for pull/merge requests of
+    /// every project. Unset, a project's own machine answers for it.
+    pub forge_host: Option<String>,
     /// Starts `git-yard serve` on a host; `{host}` is replaced.
     pub connect: Vec<String>,
     /// Opens a shell in a worktree on a host, with the placeholders of
@@ -93,6 +96,7 @@ impl Default for Pick {
             worktree_path: "{main}.{branch}".into(),
             post_create: None,
             hosts: Vec::new(),
+            forge_host: None,
             connect: [
                 "ssh",
                 "-T",

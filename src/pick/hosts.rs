@@ -15,7 +15,7 @@ use crossbeam_channel::{Sender, bounded};
 
 use crate::core::config::Pick;
 use crate::core::ids::RepoKey;
-use crate::git::remote::Forge;
+use crate::git::remote::{Forge, project_forge};
 
 use super::engine::{Control, Engine, Event};
 use super::forge::Request;
@@ -54,8 +54,10 @@ struct Connection {
     /// picker owns the screen; then only the last line is kept.
     echo: AtomicBool,
     last_line: Mutex<Option<String>>,
-    /// Projects fetched this session; each happens at most once.
+    /// Projects fetched and upstreams queried this session; each happens
+    /// at most once.
     fetched: Mutex<HashSet<RepoKey>>,
+    queried: Mutex<HashSet<String>>,
 }
 
 impl Connection {
@@ -207,6 +209,7 @@ impl Hosts {
                 echo: AtomicBool::new(false),
                 last_line: Mutex::default(),
                 fetched: Mutex::default(),
+                queried: Mutex::default(),
             });
             let said = {
                 let connection = connection.clone();
@@ -255,6 +258,57 @@ impl Hosts {
                     },
                 )
                 .is_ok()
+    }
+
+    fn ready(&self, host: &str) -> Option<&Arc<Connection>> {
+        let connection = self.connections.get(host)?;
+        let alive = connection
+            .child
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .try_wait()
+            .is_ok_and(|status| status.is_none());
+        alive.then_some(connection)
+    }
+
+    /// Asks a host for an upstream's open requests. Returns whether it was
+    /// asked; not when it is gone or was asked already.
+    pub fn query_requests(&self, host: &str, identity: &str, forge: &Forge) -> bool {
+        let Some(connection) = self.ready(host) else {
+            return false;
+        };
+        let fresh = connection
+            .queried
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(identity.to_owned());
+        fresh
+            && connection
+                .call(
+                    connection.next.fetch_add(1, Ordering::Relaxed),
+                    Method::Requests {
+                        identity: identity.to_owned(),
+                        forge: forge.clone(),
+                    },
+                )
+                .is_ok()
+    }
+
+    /// Asks a host about one request. Returns whether it was asked.
+    pub fn query_details(&self, host: &str, identity: &str, forge: &Forge, number: u64) -> bool {
+        let Some(connection) = self.ready(host) else {
+            return false;
+        };
+        connection
+            .call(
+                connection.next.fetch_add(1, Ordering::Relaxed),
+                Method::Details {
+                    identity: identity.to_owned(),
+                    forge: forge.clone(),
+                    number,
+                },
+            )
+            .is_ok()
     }
 
     /// Switches to a target on the project's host and waits for the
@@ -320,6 +374,18 @@ impl Drop for Hosts {
 pub struct Sources {
     pub engine: Engine,
     pub hosts: Hosts,
+    /// `pick.forge_host`.
+    pub forge_host: Option<String>,
+}
+
+impl Sources {
+    /// The host whose forge CLIs answer about a project: the configured
+    /// one, else the project's own. `None` is this machine.
+    fn forge_host<'a>(&'a self, project: Option<&'a Project>) -> Option<&'a str> {
+        self.forge_host
+            .as_deref()
+            .or_else(|| project.and_then(|project| project.host.as_deref()))
+    }
 }
 
 impl Control for Sources {
@@ -330,13 +396,24 @@ impl Control for Sources {
         }
     }
 
-    /// Always asked from here: requests belong to the upstream, and this
-    /// is where the forge CLIs are signed in.
+    /// Requests belong to the upstream, so any machine signed in to the
+    /// forge can answer. One that cannot be asked leaves it to this one.
     fn query_requests(&self, project: &Project) -> bool {
+        if let Some(host) = self.forge_host(Some(project))
+            && let Some(forge) = project_forge(&project.remotes)
+            && self.hosts.ready(host).is_some()
+        {
+            return self.hosts.query_requests(host, &project.identity(), &forge);
+        }
         self.engine.query_requests(project)
     }
 
     fn query_details(&self, identity: &str, forge: &Forge, number: u64) -> bool {
+        if let Some(host) = self.forge_host(None)
+            && self.hosts.query_details(host, identity, forge, number)
+        {
+            return true;
+        }
         self.engine.query_details(identity, forge, number)
     }
 }

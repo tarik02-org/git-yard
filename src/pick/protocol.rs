@@ -11,7 +11,7 @@ use super::launch::{Action, Switched};
 use super::listing::{Project, Target};
 
 /// Bumped when either side would misread the other.
-pub const PROTOCOL: u32 = 1;
+pub const PROTOCOL: u32 = 2;
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Call {
@@ -33,6 +33,15 @@ pub enum Method {
         target: Target,
         request: Option<Box<(Forge, Request)>>,
         action: Action,
+    },
+    /// Lists an upstream's open requests with this host's forge CLIs.
+    /// Answered by a `requests` event, unless already asked this session.
+    Requests { identity: String, forge: Forge },
+    /// Loads one request. Answered by a `details` event.
+    Details {
+        identity: String,
+        forge: Forge,
+        number: u64,
     },
 }
 

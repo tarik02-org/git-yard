@@ -95,7 +95,11 @@ pub(crate) fn run(
     let hosts = Hosts::connect(pick, &updates);
     let mut app = PickApp::new(
         session.config.clone(),
-        Sources { engine, hosts },
+        Sources {
+            engine,
+            hosts,
+            forge_host: pick.forge_host.clone(),
+        },
         std::mem::take(&mut cache.listings),
         std::mem::take(&mut cache.requests),
         cache.picks.clone(),

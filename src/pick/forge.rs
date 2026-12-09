@@ -10,7 +10,7 @@ use std::time::Duration;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 
-use crate::core::ids::Timestamp;
+use crate::core::ids::{RepoKey, Timestamp};
 use crate::git::process::Supervisor;
 use crate::git::remote::{Forge, ForgeKind};
 
@@ -116,11 +116,17 @@ pub fn list_command(forge: &Forge) -> Command {
     }
 }
 
-pub fn fetch(supervisor: &Supervisor, project: &Project, forge: &Forge) -> Result<Vec<Request>> {
-    // A project on another host has no directory or repository here.
-    let (dir, tag) = match project.host {
-        None => (project.main_path.as_path(), Some(&project.repo)),
-        Some(_) => (Path::new("/"), None),
+/// Lists the open requests. `at` is the project's main worktree and
+/// repository when it is on this machine: the query runs there and stops
+/// with the project's other commands.
+pub fn fetch(
+    supervisor: &Supervisor,
+    forge: &Forge,
+    at: Option<(&Path, &RepoKey)>,
+) -> Result<Vec<Request>> {
+    let (dir, tag) = match at {
+        Some((dir, repo)) => (dir, Some(repo)),
+        None => (Path::new("/"), None),
     };
     let output = supervisor
         .run(list_command(forge), dir, TIMEOUT, tag)

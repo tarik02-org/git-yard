@@ -108,3 +108,85 @@ fn a_host_that_is_not_git_yard_fails_with_what_it_said() {
         }
     }
 }
+
+#[test]
+fn a_host_answers_for_requests_with_its_own_forge_cli() {
+    let env = Env::new();
+    let bin = env.dir.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let glab = bin.join("glab");
+    // Only the host is signed in: the picker's machine has no glab at all.
+    fs::write(
+        &glab,
+        r#"#!/bin/sh
+case "$*" in
+  "mr list --repo group/app "*) echo '[{"iid":581,"title":"Faster","author":{"username":"me"},"source_branch":"perf/x","source_project_id":1,"target_project_id":1}]' ;;
+  "mr view 581 --repo group/app "*) echo '{"state":"opened","target_branch":"main","description":"body"}' ;;
+  *) echo "unexpected: $*" >&2; exit 1 ;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&glab, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    let config = env.dir.path().join("config.toml");
+    fs::write(&config, format!("roots = [{:?}]\n", env.root)).unwrap();
+    let pick = Pick {
+        hosts: vec!["box".into()],
+        connect: [
+            "env".to_owned(),
+            format!("PATH={}:{}", bin.display(), std::env::var("PATH").unwrap()),
+            env!("CARGO_BIN_EXE_git-yard").to_owned(),
+            "--config".to_owned(),
+            config.to_str().unwrap().to_owned(),
+            "serve".to_owned(),
+        ]
+        .to_vec(),
+        ..Pick::default()
+    };
+    let (updates, events) = unbounded();
+    let hosts = Hosts::connect(&pick, &updates);
+    let forge = git_yard::git::remote::forge("origin", "git@gitlab.com:group/app.git").unwrap();
+    let identity = "gitlab.com/group/app";
+
+    // Queries go only to a host that is up.
+    loop {
+        match events.recv_timeout(Duration::from_secs(30)).unwrap() {
+            Update::Host {
+                state: HostState::Ready,
+                ..
+            } => break,
+            Update::Host {
+                state: HostState::Failed(error),
+                ..
+            } => panic!("{error}"),
+            _ => {}
+        }
+    }
+    assert!(hosts.query_requests("box", identity, &forge));
+    assert!(!hosts.query_requests("box", identity, &forge), "asked once");
+    assert!(hosts.query_details("box", identity, &forge, 581));
+
+    let (mut requests, mut details) = (None, None);
+    while requests.is_none() || details.is_none() {
+        if let Update::Event { host, event } = events.recv_timeout(Duration::from_secs(30)).unwrap()
+        {
+            assert_eq!(host.as_deref(), Some("box"));
+            match *event {
+                Event::Requests { identity: got, result } => {
+                    assert_eq!(got, identity);
+                    requests = Some(result.unwrap());
+                }
+                Event::Details { number, result, .. } => {
+                    assert_eq!(number, 581);
+                    details = Some(result.unwrap());
+                }
+                _ => {}
+            }
+        }
+    }
+    let requests = requests.unwrap();
+    assert_eq!(requests.items.len(), 1);
+    assert_eq!(requests.items[0].number, 581);
+    assert_eq!(requests.items[0].branch, "perf/x");
+    assert_eq!(details.unwrap().base.as_deref(), Some("main"));
+}

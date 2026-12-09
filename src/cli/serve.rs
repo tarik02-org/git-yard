@@ -82,6 +82,16 @@ pub(crate) fn run(session: &Session) -> Result<ExitCode> {
                     }));
                 }
             }
+            Method::Requests { identity, forge } => {
+                engine.query_upstream(identity, forge);
+            }
+            Method::Details {
+                identity,
+                forge,
+                number,
+            } => {
+                engine.query_details(&identity, &forge, number);
+            }
             Method::Switch {
                 project,
                 target,
