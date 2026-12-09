@@ -17,12 +17,13 @@ use tui_input::backend::crossterm::EventHandler;
 
 use crate::core::config::Config;
 use crate::core::ids::{Timestamp, now};
-use crate::git::remote::Forge;
+use crate::git::remote::{Forge, project_forge};
 use crate::pick::engine::{Control, Event};
 use crate::pick::forge::{Details, Request, Requests};
 use crate::pick::hosts::{HostState, Update};
 use crate::pick::launch::{self, Action};
 use crate::pick::listing::{Listing, Project, ProjectKey, Target};
+use crate::pick::query::Query;
 use crate::pick::rank::{self, Group, Hit, Item, Ranker};
 
 use super::event_loop::{App, Flow};
@@ -339,9 +340,38 @@ impl<C: Control> PickApp<C> {
     /// Fetches the projects the user is looking at and refreshes their
     /// requests.
     fn refresh_shown(&mut self) {
+        let query = Query::parse(self.query.value());
+        // Asking every project about a number refreshes requests only;
+        // fetching them all would cost far more than it shows.
+        let everywhere = self.scope.is_none()
+            && query.link.is_none()
+            && !query.numbers.is_empty()
+            && query.text.is_empty();
         let identities: Vec<String> = match &self.scope {
             Some(scope) => vec![scope.clone()],
             None if self.query.value().trim().is_empty() => Vec::new(),
+            None if query.link.is_some() => {
+                let link = query.link.as_ref().map_or("", |link| link.identity.as_str());
+                self.groups
+                    .iter()
+                    .filter(|group| group.identity.eq_ignore_ascii_case(link))
+                    .map(|group| group.identity.to_string())
+                    .collect()
+            }
+            // A request number alone may be in any project of its forge:
+            // ask about all of them.
+            None if everywhere => self
+                .groups
+                .iter()
+                .filter(|group| {
+                    self.projects_of(&group.identity).first().is_some_and(|project| {
+                        project_forge(&project.remotes).is_some_and(|forge| {
+                            query.numbers.iter().all(|named| named.kind == forge.kind)
+                        })
+                    })
+                })
+                .map(|group| group.identity.to_string())
+                .collect(),
             None => {
                 let mut seen = HashSet::new();
                 let shown: Vec<String> = self
@@ -363,7 +393,7 @@ impl<C: Control> PickApp<C> {
         };
         for identity in identities {
             let projects = self.projects_of(&identity);
-            for project in &projects {
+            for project in projects.iter().filter(|_| !everywhere) {
                 if self.control.fetch(project) {
                     self.fetching.insert(project.key());
                 }
@@ -386,9 +416,8 @@ impl<C: Control> PickApp<C> {
     }
 
     fn identities_named_in_query(&self) -> Vec<String> {
-        let words: Vec<String> = self
-            .query
-            .value()
+        let words: Vec<String> = Query::parse(self.query.value())
+            .text
             .to_lowercase()
             .split_whitespace()
             .map(str::to_owned)

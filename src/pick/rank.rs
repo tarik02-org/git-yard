@@ -9,6 +9,7 @@ use nucleo_matcher::{Matcher, Utf32String};
 
 use super::forge::{self, Request, Requests};
 use super::listing::{Listing, Project, Target, history_key};
+use super::query::Query;
 use crate::core::ids::Timestamp;
 use crate::git::remote::Forge;
 
@@ -342,22 +343,48 @@ impl Ranker {
             return order.into_iter().map(Hit::Item).collect();
         }
 
-        let pattern = Pattern::parse(
-            &literal_request_numbers(query),
-            CaseMatching::Smart,
-            Normalization::Smart,
-        );
+        // Request numbers and links select rows outright; only the other
+        // words are matched fuzzily, so `!581` never matches `issue-5817`.
+        let query = Query::parse(query);
+        let mut numbers = query.numbers.clone();
+        numbers.extend(query.link.as_ref().and_then(|link| link.request));
+        let linked = |identity: &str| {
+            query
+                .link
+                .as_ref()
+                .is_none_or(|link| identity.eq_ignore_ascii_case(&link.identity))
+        };
+        let numbered = |item: &Item| {
+            numbers.is_empty()
+                || item.request.as_ref().is_some_and(|(forge, request)| {
+                    numbers
+                        .iter()
+                        .all(|named| named.kind == forge.kind && named.number == request.number)
+                })
+        };
+        let pattern = Pattern::parse(&query.text, CaseMatching::Smart, Normalization::Smart);
+        let mut score = |haystack: &Utf32String| match query.text.is_empty() {
+            true => Some(0),
+            false => pattern.score(haystack.slice(..), &mut self.matcher),
+        };
         let mut scored: Vec<(u32, Option<Timestamp>, Hit)> = Vec::new();
-        if scope.is_none() {
+        if scope.is_none() && numbers.is_empty() {
             for (index, group) in groups.iter().enumerate() {
-                if let Some(score) = pattern.score(group.haystack.slice(..), &mut self.matcher) {
+                if !linked(&group.identity) {
+                    continue;
+                }
+                if let Some(score) = score(&group.haystack) {
                     let bonus = recency_bonus(group.time.map(|time| now - time)) + GROUP_BONUS;
                     scored.push((score + bonus, group.time, Hit::Group(index)));
                 }
             }
         }
-        for (index, item) in items.iter().enumerate().filter(|(_, item)| shown(item)) {
-            if let Some(score) = pattern.score(item.haystack.slice(..), &mut self.matcher) {
+        for (index, item) in items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| shown(item) && linked(&item.identity) && numbered(item))
+        {
+            if let Some(score) = score(&item.haystack) {
                 let age = recency(item).map(|time| now - time);
                 let bonus = recency_bonus(age) + kind_bonus(&item.target);
                 scored.push((score + bonus, recency(item), Hit::Item(index)));
@@ -370,21 +397,6 @@ impl Ranker {
 
 /// A project named by the search comes before its own rows.
 const GROUP_BONUS: u32 = 12;
-
-/// `!123` is how GitLab names merge requests, but a leading `!` negates a
-/// search term; such terms are escaped to match literally.
-fn literal_request_numbers(query: &str) -> String {
-    query
-        .split(' ')
-        .map(|term| match term.strip_prefix('!') {
-            Some(number) if !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()) => {
-                format!("\\{term}")
-            }
-            _ => term.to_owned(),
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
 
 /// A matched character scores about 16, so these only reorder close matches.
 fn recency_bonus(age: Option<Timestamp>) -> u32 {
@@ -550,9 +562,54 @@ mod tests {
     }
 
     #[test]
-    fn merge_request_numbers_match_literally() {
-        assert_eq!(literal_request_numbers("cli !4090"), "cli \\!4090");
-        assert_eq!(literal_request_numbers("!draft !"), "!draft !");
+    fn request_numbers_and_links_select_rows_exactly() {
+        let mut charts = listing(
+            "g/charts",
+            vec![
+                (worktree("charts", "main"), 50, true),
+                (worktree("charts", "issue-5817"), 10, false),
+            ],
+        );
+        charts.project.remotes[0].url = Some("git@gitlab.com:g/charts.git".into());
+        let forge = crate::git::remote::project_forge(&charts.project.remotes).unwrap();
+        let request = |number, branch: &str| Request {
+            number,
+            title: format!("change {number}"),
+            author: "me".into(),
+            branch: branch.into(),
+            fork_owner: None,
+            cross: false,
+            updated_at: Some(NOW - 5),
+        };
+        let requests = Requests {
+            forge,
+            fetched_at: NOW,
+            items: vec![request(581, "perf/x"), request(5810, "perf/y")],
+        };
+        let mut api = listing("g/api", vec![(worktree("api", "main"), 20, true)]);
+        api.project.remotes[0].url = Some("git@gitlab.com:g/api.git".into());
+        let mut items = items(&charts, Some(&requests));
+        items.extend(super::items(&api, None));
+        let none = HashMap::new();
+        let picks = BTreeMap::new();
+
+        assert_eq!(rank(&items, "!581", None, &picks, &none), ["g/charts perf/x"]);
+        assert_eq!(rank(&items, "charts !581", None, &picks, &none), ["g/charts perf/x"]);
+        assert_eq!(rank(&items, "api !581", None, &picks, &none), Vec::<String>::new());
+        assert_eq!(
+            rank(
+                &items,
+                "https://gitlab.com/g/charts/-/merge_requests/5810",
+                None,
+                &picks,
+                &none
+            ),
+            ["g/charts perf/y"]
+        );
+        assert_eq!(
+            rank(&items, "git@gitlab.com:g/api.git", None, &picks, &none),
+            ["[g/api]", "g/api main"]
+        );
     }
 
     #[test]
