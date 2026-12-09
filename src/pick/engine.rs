@@ -8,7 +8,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
+use crossbeam_channel::{Sender, bounded, unbounded};
+use serde::{Deserialize, Serialize};
 
 use crate::core::config::Config;
 use crate::core::ids::{RepoKey, now};
@@ -16,12 +17,13 @@ use crate::fs::walk::{FoundRepo, normalize_roots, walk};
 use crate::git::fetch::{self as fetching, fetched_within};
 use crate::git::open::Registry;
 use crate::git::process::Supervisor;
-use crate::git::remote::project_forge;
+use crate::git::remote::{Forge, project_forge};
 
-use super::forge::{self, Requests};
+use super::forge::{self, Details, Requests};
 use super::listing::{Listing, Project, list_project};
 
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "event", rename_all = "kebab-case")]
 pub enum Event {
     Listed(Listing),
     ListFailed {
@@ -36,14 +38,29 @@ pub enum Event {
         repo: RepoKey,
         error: Option<String>,
     },
+    /// Open requests of the upstream `identity` names.
     Requests {
-        repo: RepoKey,
+        identity: String,
         result: Result<Requests, String>,
+    },
+    Details {
+        identity: String,
+        number: u64,
+        result: Result<Details, String>,
+    },
+}
+
+enum Query {
+    Requests(Project),
+    Details {
+        identity: String,
+        forge: Forge,
+        number: u64,
     },
 }
 
 struct Shared {
-    events: Sender<Event>,
+    sink: Box<dyn Fn(Event) + Send + Sync>,
     config: Arc<Config>,
     roots: Vec<PathBuf>,
     registry: Arc<Registry>,
@@ -52,7 +69,16 @@ struct Shared {
 
 impl Shared {
     fn send(&self, event: Event) {
-        let _ = self.events.send(event);
+        (self.sink)(event);
+    }
+
+    /// Reads a project again after its repository changed.
+    fn relist(&self, repo: &RepoKey) {
+        self.registry.forget(repo.path());
+        self.list(&FoundRepo {
+            common_dir: repo.path().to_path_buf(),
+            root: self.roots.first().cloned().unwrap_or_default(),
+        });
     }
 
     fn list(&self, found: &FoundRepo) {
@@ -75,21 +101,23 @@ impl Shared {
 pub struct Engine {
     shared: Arc<Shared>,
     fetch_tx: Sender<Project>,
-    forge_tx: Sender<Project>,
-    /// Projects fetched or queried this session; each happens at most once.
+    forge_tx: Sender<Query>,
+    /// Projects fetched and upstreams queried this session; each happens
+    /// at most once.
     fetched: Mutex<HashSet<RepoKey>>,
-    queried: Mutex<HashSet<RepoKey>>,
+    queried: Mutex<HashSet<String>>,
 }
 
 impl Engine {
+    /// Starts discovery. Events go to `sink`, from several threads.
     pub fn start(
         config: Arc<Config>,
         registry: Arc<Registry>,
         supervisor: Arc<Supervisor>,
-    ) -> (Engine, Receiver<Event>) {
-        let (events, receiver) = unbounded();
+        sink: impl Fn(Event) + Send + Sync + 'static,
+    ) -> Engine {
         let shared = Arc::new(Shared {
-            events,
+            sink: Box::new(sink),
             roots: normalize_roots(&config.roots),
             config: config.clone(),
             registry,
@@ -125,7 +153,7 @@ impl Engine {
         }
 
         let (fetch_tx, fetch_rx) = unbounded::<Project>();
-        let (forge_tx, forge_rx) = unbounded::<Project>();
+        let (forge_tx, forge_rx) = unbounded::<Query>();
         for _ in 0..config.pick.jobs {
             let (fetch_shared, fetch_rx) = (shared.clone(), fetch_rx.clone());
             thread::spawn(move || {
@@ -141,46 +169,59 @@ impl Engine {
                         error,
                     });
                     if fetched {
-                        shared.registry.forget(project.repo.path());
-                        shared.list(&FoundRepo {
-                            common_dir: project.repo.path().to_path_buf(),
-                            root: shared.roots.first().cloned().unwrap_or_default(),
-                        });
+                        shared.relist(&project.repo);
                     }
                 }
             });
             let (forge_shared, forge_rx) = (shared.clone(), forge_rx.clone());
             thread::spawn(move || {
                 let shared = forge_shared;
-                for project in forge_rx {
-                    let Some(forge) = project_forge(&project.remotes) else {
-                        continue;
-                    };
-                    let result = forge::fetch(&shared.supervisor, &project, &forge)
-                        .map(|items| Requests {
+                for query in forge_rx {
+                    shared.send(match query {
+                        Query::Requests(project) => {
+                            let Some(forge) = project_forge(&project.remotes) else {
+                                continue;
+                            };
+                            let result = forge::fetch(&shared.supervisor, &project, &forge)
+                                .map(|items| Requests {
+                                    forge,
+                                    fetched_at: now(),
+                                    items,
+                                })
+                                .map_err(|error| format!("{error:#}"));
+                            Event::Requests {
+                                identity: project.identity(),
+                                result,
+                            }
+                        }
+                        Query::Details {
+                            identity,
                             forge,
-                            fetched_at: now(),
-                            items,
-                        })
-                        .map_err(|error| format!("{error:#}"));
-                    shared.send(Event::Requests {
-                        repo: project.repo.clone(),
-                        result,
+                            number,
+                        } => Event::Details {
+                            result: forge::details(&shared.supervisor, &forge, number)
+                                .map_err(|error| format!("{error:#}")),
+                            identity,
+                            number,
+                        },
                     });
                 }
             });
         }
 
-        (
-            Engine {
-                shared,
-                fetch_tx,
-                forge_tx,
-                fetched: Mutex::default(),
-                queried: Mutex::default(),
-            },
-            receiver,
-        )
+        Engine {
+            shared,
+            fetch_tx,
+            forge_tx,
+            fetched: Mutex::default(),
+            queried: Mutex::default(),
+        }
+    }
+
+    /// Reads a project again after something outside the engine changed
+    /// its repository.
+    pub fn relist(&self, repo: &RepoKey) {
+        self.shared.relist(repo);
     }
 }
 
@@ -191,6 +232,9 @@ pub trait Control {
     fn fetch(&self, project: &Project) -> bool;
     /// Refreshes open requests. Returns whether a query was queued.
     fn query_requests(&self, project: &Project) -> bool;
+    /// Loads what the forge knows about one request. Returns whether a
+    /// query was queued.
+    fn query_details(&self, identity: &str, forge: &Forge, number: u64) -> bool;
 }
 
 impl Control for Engine {
@@ -212,9 +256,18 @@ impl Control for Engine {
             return false;
         }
         let mut queried = self.queried.lock().unwrap_or_else(PoisonError::into_inner);
-        if !queried.insert(project.repo.clone()) {
+        if !queried.insert(project.identity()) {
             return false;
         }
-        self.forge_tx.send(project.clone()).is_ok()
+        self.forge_tx.send(Query::Requests(project.clone())).is_ok()
+    }
+
+    fn query_details(&self, identity: &str, forge: &Forge, number: u64) -> bool {
+        let query = Query::Details {
+            identity: identity.to_owned(),
+            forge: forge.clone(),
+            number,
+        };
+        self.forge_tx.send(query).is_ok()
     }
 }

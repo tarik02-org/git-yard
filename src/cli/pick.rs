@@ -4,8 +4,10 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use anyhow::Result;
+use crossbeam_channel::unbounded;
 use serde::Serialize;
 
+use crate::core::error::Error;
 use crate::core::ids::{RepoKey, YardPath, now};
 use crate::git::open::{GitContext, Registry};
 use crate::git::process::Supervisor;
@@ -13,6 +15,7 @@ use crate::git::remote::Forge;
 use crate::pick::cache::PickCache;
 use crate::pick::engine::Engine;
 use crate::pick::forge::Request;
+use crate::pick::hosts::{Hosts, Sources, Update};
 use crate::pick::launch::{self, Action, Handoff};
 use crate::pick::listing::{Target, history_key};
 use crate::ui::event_loop;
@@ -25,6 +28,9 @@ use super::exit;
 /// What `--json` prints: the selection, without switching.
 #[derive(Serialize)]
 struct Selection<'a> {
+    /// The SSH host the project is on; absent for this machine.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host: Option<&'a str>,
     project: &'a str,
     repo: &'a RepoKey,
     main: &'a YardPath,
@@ -43,8 +49,15 @@ pub(crate) fn run(
     query: String,
     tmux: bool,
     json: bool,
+    open: Option<String>,
     command: Vec<String>,
 ) -> Result<ExitCode> {
+    let pick = &session.config.pick;
+    if let Some(open) = &open
+        && !pick.openers.contains_key(open)
+    {
+        return Err(Error::Usage(format!("no opener named {open} in pick.openers")).into());
+    }
     let handoff = if json {
         None
     } else if tmux {
@@ -52,7 +65,10 @@ pub(crate) fn run(
     } else if command.is_empty() {
         Some(Handoff::Print)
     } else {
-        Some(Handoff::Command(command))
+        Some(Handoff::Command {
+            command,
+            terminal: false,
+        })
     };
     let cache_file = &session.locations.pick_file;
     let mut cache = if session.no_cache {
@@ -66,10 +82,20 @@ pub(crate) fn run(
     let input = terminal::input();
     let supervisor = Arc::new(Supervisor::default());
     let registry = Arc::new(Registry::new(GitContext::default()));
-    let (engine, events) = Engine::start(session.config.clone(), registry, supervisor.clone());
+    let (updates, events) = unbounded();
+    let engine = Engine::start(session.config.clone(), registry, supervisor.clone(), {
+        let updates = updates.clone();
+        move |event| {
+            let _ = updates.send(Update::Event {
+                host: None,
+                event: Box::new(event),
+            });
+        }
+    });
+    let hosts = Hosts::connect(pick, &updates);
     let mut app = PickApp::new(
         session.config.clone(),
-        engine,
+        Sources { engine, hosts },
         std::mem::take(&mut cache.listings),
         std::mem::take(&mut cache.requests),
         cache.picks.clone(),
@@ -79,8 +105,13 @@ pub(crate) fn run(
     drop(input);
     drop(screen);
 
+    cache.requests = app
+        .requests
+        .into_iter()
+        .filter(|(identity, _)| app.groups.iter().any(|group| *group.identity == **identity))
+        .collect();
     cache.listings = app.listings.into_values().collect();
-    cache.requests = app.requests.into_iter().collect();
+    let hosts = app.control.hosts;
     let save = |cache: &mut PickCache| {
         if !session.no_cache
             && let Err(error) = cache.save(cache_file, now())
@@ -102,13 +133,17 @@ pub(crate) fn run(
         signals.finish(outcome.signal);
         return Ok(exit::code(exit::CANCELLED));
     };
-    // The chosen repository is about to change; nothing else may run.
-    supervisor.kill_tagged(&choice.project.repo);
+    // The chosen repository is about to change; nothing else may run. Its
+    // host does the same for a repository there.
+    if choice.project.host.is_none() {
+        supervisor.kill_tagged(&choice.project.repo);
+    }
     supervisor.shutdown();
     signals.finish(None);
 
     let Some(handoff) = handoff else {
         let selection = Selection {
+            host: choice.project.host.as_deref(),
             project: &choice.project.label,
             repo: &choice.project.repo,
             main: &choice.project.main_path,
@@ -126,13 +161,33 @@ pub(crate) fn run(
         return Ok(exit::code(exit::OK));
     };
 
-    let switched = match launch::switch(
-        &session.config.pick,
-        &choice.project,
-        &choice.target,
-        choice.request.as_ref(),
-        &choice.action,
-    ) {
+    let handoff = if choice.print_only {
+        Ok(Handoff::Print)
+    } else {
+        launch::handoff_for(
+            pick,
+            &handoff,
+            choice.opener.as_deref().or(open.as_deref()),
+            choice.project.host.as_deref(),
+        )
+    };
+    let switched = handoff.and_then(|handoff| {
+        let request = choice.request.as_ref();
+        let switched = match choice.project.host {
+            None => launch::switch(
+                pick,
+                &choice.project,
+                &choice.target,
+                request,
+                &choice.action,
+            ),
+            Some(_) => hosts.switch(&choice.project, &choice.target, request, &choice.action),
+        };
+        Ok((handoff, switched?))
+    });
+    // The handoff may replace this process: hang up first.
+    drop(hosts);
+    let (handoff, switched) = match switched {
         Ok(switched) => switched,
         Err(error) => {
             save(&mut cache);
@@ -147,14 +202,9 @@ pub(crate) fn run(
     };
     cache
         .picks
-        .insert(history_key(choice.project.repo.path(), &worktree), picked);
+        .insert(history_key(&choice.project, &worktree), picked);
     save(&mut cache);
 
-    let handoff = if choice.print_only {
-        Handoff::Print
-    } else {
-        handoff
-    };
     launch::hand_off(&handoff, &choice.project, &switched)?;
     Ok(exit::code(exit::OK))
 }

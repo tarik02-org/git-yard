@@ -1,6 +1,7 @@
 //! Configuration: the user's config file or `--config`, never a file found
 //! in the scanned tree, since it can name commands to run.
 
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
 use serde::Deserialize;
@@ -46,6 +47,27 @@ pub struct Pick {
     /// Shell command run in a new worktree, with GIT_YARD_PATH and
     /// GIT_YARD_BRANCH in its environment.
     pub post_create: Option<String>,
+    /// SSH destinations whose projects join the picker.
+    pub hosts: Vec<String>,
+    /// Starts `git-yard serve` on a host; `{host}` is replaced.
+    pub connect: Vec<String>,
+    /// Opens a shell in a worktree on a host, with the placeholders of
+    /// an opener.
+    pub remote_shell: Vec<String>,
+    /// Named ways to open a worktree, offered by the picker.
+    pub openers: BTreeMap<String, Opener>,
+}
+
+/// Commands run on this machine; `{path}`, `{path:q}` (quoted for a
+/// shell), `{project}`, `{branch}` and `{host}` are replaced. An opener
+/// without a command for where the worktree is, is not offered for it.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Opener {
+    /// For a worktree on this machine; runs in it.
+    pub local: Vec<String>,
+    /// For a worktree on an SSH host.
+    pub remote: Vec<String>,
 }
 
 /// What creates and switches worktrees for the picker.
@@ -70,6 +92,27 @@ impl Default for Pick {
             switcher: Switcher::Auto,
             worktree_path: "{main}.{branch}".into(),
             post_create: None,
+            hosts: Vec::new(),
+            connect: [
+                "ssh",
+                "-T",
+                "-o",
+                "BatchMode=yes",
+                "{host}",
+                "git-yard",
+                "serve",
+            ]
+            .map(String::from)
+            .to_vec(),
+            remote_shell: [
+                "ssh",
+                "-t",
+                "{host}",
+                "cd -- {path:q} && exec \"${SHELL:-sh}\" -l",
+            ]
+            .map(String::from)
+            .to_vec(),
+            openers: BTreeMap::new(),
         }
     }
 }
@@ -253,6 +296,19 @@ impl Config {
         }
         if parts[..4].iter().all(|(_, value)| *value == 0.0) {
             return Err("at least one rating weight must be above 0".into());
+        }
+        if self.pick.connect.is_empty() {
+            return Err("pick.connect must name a command".into());
+        }
+        if self.pick.remote_shell.is_empty() {
+            return Err("pick.remote_shell must name a command".into());
+        }
+        for (name, opener) in &self.pick.openers {
+            if opener.local.is_empty() && opener.remote.is_empty() {
+                return Err(format!(
+                    "pick.openers.{name} needs a local or remote command"
+                ));
+            }
         }
         validate_worktree_path(&self.pick.worktree_path)
     }

@@ -13,7 +13,8 @@ let
     gyp() {
       local dir
       dir="$(${lib.getExe cfg.package} pick "$@")" || return $?
-      [ -n "$dir" ] || return 1
+      # Nothing printed: an opener or another host took the pick.
+      [ -n "$dir" ] || return 0
       builtin cd -- "$dir"
     }
   '';
@@ -66,6 +67,9 @@ in
       body = ''
         set -l dir (${lib.getExe cfg.package} pick $argv)
         or return $status
+        # Nothing printed: an opener or another host took the pick.
+        test (count $dir) -eq 0
+        and return 0
         test (count $dir) -eq 1
         or return 1
         test -n "$dir"

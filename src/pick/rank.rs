@@ -1,8 +1,7 @@
-//! Picker rows and their order: which targets show for a query and scope,
-//! and how matches and recency combine.
+//! Picker rows and their order: which projects and targets show for a
+//! query and scope, and how matches and recency combine.
 
-use std::collections::BTreeMap;
-use std::path::Path;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
 use nucleo_matcher::pattern::{CaseMatching, Normalization, Pattern};
@@ -15,6 +14,8 @@ use crate::git::remote::Forge;
 
 pub struct Item {
     pub project: Arc<Project>,
+    /// Shared with the same project on other hosts.
+    pub identity: Arc<str>,
     pub target: Target,
     pub time: Option<Timestamp>,
     pub subject: Option<String>,
@@ -52,22 +53,27 @@ impl Item {
     /// `#412 title · @author`, or the tip commit subject.
     pub fn info_text(&self) -> String {
         match &self.request {
-            Some((forge, request)) => format!(
-                "{}{} {} · @{}",
-                forge.kind.sigil(),
-                request.number,
-                request.title,
-                request.author
-            ),
+            Some((forge, request)) => request_text(forge, request),
             None => self.subject.clone().unwrap_or_default(),
         }
     }
+}
+
+pub fn request_text(forge: &Forge, request: &Request) -> String {
+    format!(
+        "{}{} {} · @{}",
+        forge.kind.sigil(),
+        request.number,
+        request.title,
+        request.author
+    )
 }
 
 /// Turns one project's listing and requests into rows. Requests attach to
 /// the branch they are about; the rest become rows of their own.
 pub fn items(listing: &Listing, requests: Option<&Requests>) -> Vec<Item> {
     let project = Arc::new(listing.project.clone());
+    let identity: Arc<str> = project.identity().into();
     let pending: Vec<&Request> = requests.map_or_else(Vec::new, |r| r.items.iter().collect());
     let mut matched = vec![false; pending.len()];
     let mut items = Vec::with_capacity(listing.entries.len());
@@ -82,6 +88,7 @@ pub fn items(listing: &Listing, requests: Option<&Requests>) -> Vec<Item> {
         }
         items.push(item(
             &project,
+            &identity,
             entry.target.clone(),
             entry.time,
             entry.subject.clone(),
@@ -97,6 +104,7 @@ pub fn items(listing: &Listing, requests: Option<&Requests>) -> Vec<Item> {
         {
             items.push(item(
                 &project,
+                &identity,
                 Target::Request {
                     number: request.number,
                 },
@@ -112,6 +120,7 @@ pub fn items(listing: &Listing, requests: Option<&Requests>) -> Vec<Item> {
 
 fn item(
     project: &Arc<Project>,
+    identity: &Arc<str>,
     target: Target,
     time: Option<Timestamp>,
     subject: Option<String>,
@@ -119,8 +128,9 @@ fn item(
     request: Option<(Forge, Request)>,
 ) -> Item {
     let mut item = Item {
-        key: history_key(project.repo.path(), &target),
+        key: history_key(project, &target),
         project: project.clone(),
+        identity: identity.clone(),
         target,
         time,
         subject,
@@ -142,6 +152,105 @@ fn item(
     item
 }
 
+/// One project, wherever it is cloned: the row to start from.
+pub struct Group {
+    pub identity: Arc<str>,
+    pub label: String,
+    /// The hosts that have it, this machine (`None`) first.
+    pub hosts: Vec<Option<String>>,
+    /// The host whose branches and requests show, and where new worktrees
+    /// are made.
+    pub active: Option<String>,
+    pub worktrees: usize,
+    pub requests: usize,
+    /// Last use: the newest worktree or pick.
+    pub time: Option<Timestamp>,
+    /// Branch of the newest worktree.
+    pub latest: Option<String>,
+    pub key: String,
+    haystack: Utf32String,
+}
+
+impl Group {
+    /// Everything before the project name; projects are listed by it.
+    pub fn namespace(&self) -> &str {
+        self.label.rsplit_once('/').map_or("", |(head, _)| head)
+    }
+}
+
+/// Merges rows into projects. `chosen` holds the hosts the user switched
+/// projects to; the others prefer this machine.
+pub fn groups(
+    items: &[Item],
+    requests: &HashMap<String, Requests>,
+    picks: &BTreeMap<String, Timestamp>,
+    chosen: &HashMap<String, Option<String>>,
+) -> Vec<Group> {
+    struct Seen<'a> {
+        hosts: BTreeSet<&'a Option<String>>,
+        worktrees: usize,
+        time: Option<Timestamp>,
+        latest: Option<(Option<Timestamp>, String)>,
+    }
+    let mut order: Vec<&Arc<str>> = Vec::new();
+    let mut seen: HashMap<&str, Seen> = HashMap::new();
+    for item in items {
+        let entry = seen.entry(&item.identity).or_insert_with(|| {
+            order.push(&item.identity);
+            Seen {
+                hosts: BTreeSet::new(),
+                worktrees: 0,
+                time: None,
+                latest: None,
+            }
+        });
+        entry.hosts.insert(&item.project.host);
+        entry.time = entry.time.max(picks.get(&item.key).copied());
+        if matches!(item.target, Target::Worktree { .. }) {
+            entry.worktrees += 1;
+            entry.time = entry.time.max(item.time);
+            if entry
+                .latest
+                .as_ref()
+                .is_none_or(|(time, _)| *time < item.time)
+            {
+                entry.latest = Some((item.time, item.branch_text()));
+            }
+        }
+    }
+    order
+        .into_iter()
+        .map(|identity| {
+            let entry = &seen[&**identity];
+            let hosts: Vec<Option<String>> =
+                entry.hosts.iter().map(|host| (*host).clone()).collect();
+            let active = chosen
+                .get(&**identity)
+                .filter(|host| hosts.contains(host))
+                .unwrap_or(&hosts[0])
+                .clone();
+            let label = items
+                .iter()
+                .find(|item| item.identity == *identity && item.project.host == active)
+                .map_or_else(String::new, |item| item.project.label.clone());
+            Group {
+                haystack: Utf32String::from(format!("{label} {identity}").as_str()),
+                key: format!("project::{identity}"),
+                identity: identity.clone(),
+                label,
+                hosts,
+                active,
+                worktrees: entry.worktrees,
+                requests: requests
+                    .get(&**identity)
+                    .map_or(0, |requests| requests.items.len()),
+                time: entry.time,
+                latest: entry.latest.as_ref().map(|(_, branch)| branch.clone()),
+            }
+        })
+        .collect()
+}
+
 fn kind_order(target: &Target) -> u8 {
     match target {
         Target::Worktree { .. } => 0,
@@ -149,6 +258,15 @@ fn kind_order(target: &Target) -> u8 {
         Target::Request { .. } => 2,
         Target::Remote { .. } => 3,
     }
+}
+
+/// A row of the picker.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Hit {
+    /// Index into the groups.
+    Group(usize),
+    /// Index into the items.
+    Item(usize),
 }
 
 pub struct Ranker {
@@ -164,43 +282,64 @@ impl Default for Ranker {
 }
 
 impl Ranker {
-    /// Indices of the rows to show, best first.
+    /// The rows to show, best first.
     ///
-    /// Without a query and scope: worktrees, base branches and previously
-    /// picked targets, most recent first. Scoped to a project: all of its
-    /// rows, worktrees first. With a query: every matching row; recency and
-    /// kind add a bonus smaller than a few matched characters.
+    /// Without a query and scope: the projects, namespace by namespace,
+    /// most recently used first. Scoped to a project: all of its rows,
+    /// worktrees first. With a query: every matching project and row;
+    /// recency and kind add a bonus smaller than a few matched characters.
+    ///
+    /// Worktrees show from every host, since they exist there. Branches
+    /// and requests show once, for the project's active host.
     pub fn rank(
         &mut self,
+        groups: &[Group],
         items: &[Item],
         query: &str,
-        scope: Option<&Path>,
+        scope: Option<&str>,
         picks: &BTreeMap<String, Timestamp>,
         now: Timestamp,
-    ) -> Vec<usize> {
+    ) -> Vec<Hit> {
         let recency = |item: &Item| picks.get(&item.key).copied().max(item.time);
-        let in_scope = |item: &Item| scope.is_none_or(|scope| item.project.repo.path() == scope);
+        let active: HashMap<&str, &Option<String>> = groups
+            .iter()
+            .map(|group| (&*group.identity, &group.active))
+            .collect();
+        let shown = |item: &Item| {
+            scope.is_none_or(|scope| &*item.identity == scope)
+                && (matches!(item.target, Target::Worktree { .. })
+                    || active.get(&*item.identity) == Some(&&item.project.host))
+        };
 
         if query.trim().is_empty() {
-            let mut shown: Vec<usize> = (0..items.len())
-                .filter(|&index| {
-                    let item = &items[index];
-                    in_scope(item)
-                        && (scope.is_some()
-                            || matches!(item.target, Target::Worktree { .. })
-                            || (item.base && matches!(item.target, Target::Local { .. }))
-                            || picks.contains_key(&item.key))
-                })
+            let Some(_) = scope else {
+                let mut newest: HashMap<&str, Option<Timestamp>> = HashMap::new();
+                for group in groups {
+                    let newest = newest.entry(group.namespace()).or_default();
+                    *newest = (*newest).max(group.time);
+                }
+                let mut order: Vec<usize> = (0..groups.len()).collect();
+                order.sort_by(|&a, &b| {
+                    let (a, b) = (&groups[a], &groups[b]);
+                    newest[b.namespace()]
+                        .cmp(&newest[a.namespace()])
+                        .then(a.namespace().cmp(b.namespace()))
+                        .then(b.time.cmp(&a.time))
+                        .then(a.label.cmp(&b.label))
+                });
+                return order.into_iter().map(Hit::Group).collect();
+            };
+            let mut order: Vec<usize> = (0..items.len())
+                .filter(|&index| shown(&items[index]))
                 .collect();
-            shown.sort_by(|&a, &b| {
+            order.sort_by(|&a, &b| {
                 let (a, b) = (&items[a], &items[b]);
-                let kind = |item: &Item| scope.map(|_| kind_order(&item.target));
-                kind(a)
-                    .cmp(&kind(b))
+                kind_order(&a.target)
+                    .cmp(&kind_order(&b.target))
                     .then(recency(b).cmp(&recency(a)))
-                    .then(a.project.label.cmp(&b.project.label))
+                    .then(a.project.host.cmp(&b.project.host))
             });
-            return shown;
+            return order.into_iter().map(Hit::Item).collect();
         }
 
         let pattern = Pattern::parse(
@@ -208,21 +347,29 @@ impl Ranker {
             CaseMatching::Smart,
             Normalization::Smart,
         );
-        let mut scored: Vec<(u32, Option<Timestamp>, usize)> = items
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| in_scope(item))
-            .filter_map(|(index, item)| {
-                let score = pattern.score(item.haystack.slice(..), &mut self.matcher)?;
+        let mut scored: Vec<(u32, Option<Timestamp>, Hit)> = Vec::new();
+        if scope.is_none() {
+            for (index, group) in groups.iter().enumerate() {
+                if let Some(score) = pattern.score(group.haystack.slice(..), &mut self.matcher) {
+                    let bonus = recency_bonus(group.time.map(|time| now - time)) + GROUP_BONUS;
+                    scored.push((score + bonus, group.time, Hit::Group(index)));
+                }
+            }
+        }
+        for (index, item) in items.iter().enumerate().filter(|(_, item)| shown(item)) {
+            if let Some(score) = pattern.score(item.haystack.slice(..), &mut self.matcher) {
                 let age = recency(item).map(|time| now - time);
                 let bonus = recency_bonus(age) + kind_bonus(&item.target);
-                Some((score + bonus, recency(item), index))
-            })
-            .collect();
+                scored.push((score + bonus, recency(item), Hit::Item(index)));
+            }
+        }
         scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
-        scored.into_iter().map(|(_, _, index)| index).collect()
+        scored.into_iter().map(|(_, _, hit)| hit).collect()
     }
 }
+
+/// A project named by the search comes before its own rows.
+const GROUP_BONUS: u32 = 12;
 
 /// `!123` is how GitLab names merge requests, but a leading `!` negates a
 /// search term; such terms are escaped to match literally.
@@ -270,6 +417,7 @@ mod tests {
     fn listing(label: &str, entries: Vec<(Target, Timestamp, bool)>) -> Listing {
         Listing {
             project: Project {
+                host: None,
                 repo: RepoKey::new(format!("/{label}/.git")),
                 label: label.into(),
                 main_path: YardPath::new(format!("/{label}")),
@@ -333,36 +481,64 @@ mod tests {
         items
     }
 
-    fn names(items: &[Item], order: &[usize]) -> Vec<String> {
-        order
-            .iter()
-            .map(|&index| {
-                format!(
-                    "{} {}",
-                    items[index].project.label,
-                    items[index].branch_text()
-                )
+    /// Ranks with nothing chosen: `[label]` for projects, `label branch`
+    /// for rows, a host in front of what is not on this machine.
+    fn rank(
+        items: &[Item],
+        query: &str,
+        scope: Option<&str>,
+        picks: &BTreeMap<String, Timestamp>,
+        chosen: &HashMap<String, Option<String>>,
+    ) -> Vec<String> {
+        let groups = groups(items, &HashMap::new(), picks, chosen);
+        Ranker::default()
+            .rank(&groups, items, query, scope, picks, NOW)
+            .into_iter()
+            .map(|hit| match hit {
+                Hit::Group(index) => format!("[{}]", groups[index].label),
+                Hit::Item(index) => {
+                    let item = &items[index];
+                    let host = item.project.host.as_ref();
+                    format!(
+                        "{}{} {}",
+                        host.map_or_else(String::new, |host| format!("{host}:")),
+                        item.project.label,
+                        item.branch_text()
+                    )
+                }
             })
             .collect()
     }
 
     #[test]
-    fn empty_query_shows_worktrees_and_bases_by_recency() {
+    fn empty_query_shows_projects_by_recency() {
         let items = fixture();
-        let order = Ranker::default().rank(&items, "", None, &BTreeMap::new(), NOW);
+        let none = HashMap::new();
         assert_eq!(
-            names(&items, &order),
-            ["charts feat", "api main", "charts main", "charts develop"]
+            rank(&items, "", None, &BTreeMap::new(), &none),
+            ["[charts]", "[api]"]
         );
+
+        let mut picks = BTreeMap::new();
+        let api_main = items
+            .iter()
+            .find(|item| item.project.label == "api")
+            .unwrap();
+        picks.insert(api_main.key.clone(), NOW);
+        assert_eq!(rank(&items, "", None, &picks, &none), ["[api]", "[charts]"]);
     }
 
     #[test]
     fn scope_shows_every_row_of_the_project_worktrees_first() {
         let items = fixture();
-        let scope = Path::new("/charts/.git");
-        let order = Ranker::default().rank(&items, "", Some(scope), &BTreeMap::new(), NOW);
         assert_eq!(
-            names(&items, &order),
+            rank(
+                &items,
+                "",
+                Some("/charts/.git"),
+                &BTreeMap::new(),
+                &HashMap::new()
+            ),
             [
                 "charts feat",
                 "charts main",
@@ -380,18 +556,56 @@ mod tests {
     }
 
     #[test]
-    fn query_reaches_remote_branches_and_picks_rank_up() {
+    fn query_reaches_remote_branches_and_names_the_project_first() {
         let items = fixture();
-        let order = Ranker::default().rank(&items, "review", None, &BTreeMap::new(), NOW);
-        assert_eq!(names(&items, &order), ["charts origin/review-me"]);
+        let none = HashMap::new();
+        assert_eq!(
+            rank(&items, "review", None, &BTreeMap::new(), &none),
+            ["charts origin/review-me"]
+        );
+        assert_eq!(
+            rank(&items, "api", None, &BTreeMap::new(), &none),
+            ["[api]", "api main"]
+        );
+    }
 
-        let mut picks = BTreeMap::new();
-        let api_main = items
-            .iter()
-            .find(|item| item.project.label == "api")
-            .unwrap();
-        picks.insert(api_main.key.clone(), NOW);
-        let order = Ranker::default().rank(&items, "", None, &picks, NOW);
-        assert_eq!(names(&items, &order)[0], "api main");
+    #[test]
+    fn clones_on_several_hosts_are_one_project_with_one_set_of_branches() {
+        let clone = |host: Option<&str>, worktree_age| {
+            let mut listing = listing(
+                "app",
+                vec![
+                    (worktree("app", "main"), worktree_age, true),
+                    (
+                        Target::Remote {
+                            remote: "origin".into(),
+                            branch: "fix".into(),
+                        },
+                        5,
+                        false,
+                    ),
+                ],
+            );
+            listing.project.host = host.map(str::to_owned);
+            listing.project.remotes[0].url = Some("git@github.com:org/app.git".into());
+            listing
+        };
+        let mut items = items(&clone(None, 50), None);
+        items.extend(super::items(&clone(Some("box"), 10), None));
+        let identity = "github.com/org/app";
+        let picks = BTreeMap::new();
+
+        let mut chosen = HashMap::new();
+        assert_eq!(rank(&items, "", None, &picks, &chosen), ["[app]"]);
+        // Worktrees of every host; branches only where the project is active.
+        assert_eq!(
+            rank(&items, "", Some(identity), &picks, &chosen),
+            ["box:app main", "app main", "app origin/fix"]
+        );
+        chosen.insert(identity.to_owned(), Some("box".to_owned()));
+        assert_eq!(
+            rank(&items, "", Some(identity), &picks, &chosen),
+            ["box:app main", "app main", "box:app origin/fix"]
+        );
     }
 }

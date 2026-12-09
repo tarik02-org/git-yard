@@ -47,6 +47,7 @@ impl Fixture {
 
     fn project(&self) -> Project {
         Project {
+            host: None,
             repo: RepoKey::new(self.env.common_dir(&self.main)),
             label: "ns/charts".into(),
             main_path: YardPath::new(&self.main),

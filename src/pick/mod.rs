@@ -1,7 +1,9 @@
 pub mod cache;
 pub mod engine;
 pub mod forge;
+pub mod hosts;
 pub mod launch;
 pub mod listing;
+pub mod protocol;
 pub mod rank;
 pub mod tmux;
