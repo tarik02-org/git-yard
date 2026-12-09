@@ -7,7 +7,7 @@ use std::path::Path;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
-use crate::core::ids::{RepoKey, Timestamp};
+use crate::core::ids::Timestamp;
 use crate::store::cache;
 
 use super::forge::Requests;
@@ -19,7 +19,8 @@ const PICK_MEMORY: Timestamp = 90 * 86_400;
 #[derive(Debug, Default, Serialize, Deserialize)]
 pub struct PickCache {
     pub listings: Vec<Listing>,
-    pub requests: Vec<(RepoKey, Requests)>,
+    /// By project identity.
+    pub requests: Vec<(String, Requests)>,
     /// History key → time of the last pick.
     pub picks: BTreeMap<String, Timestamp>,
 }

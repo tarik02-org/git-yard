@@ -2,7 +2,8 @@
 //! remote branches. Requests come from `forge`.
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::fmt;
+use std::path::PathBuf;
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -12,16 +13,51 @@ use crate::core::config::Config;
 use crate::core::facts::Head;
 use crate::core::ids::{RepoKey, Timestamp, YardPath};
 use crate::fs::walk::FoundRepo;
-use crate::git::remote::Remote;
+use crate::git::remote::{self, Remote};
 use crate::git::{head, inventory, refs};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Project {
+    /// The SSH host the project is on; `None` is this machine. A host
+    /// reports its own projects without one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub host: Option<String>,
     pub repo: RepoKey,
     pub label: String,
     /// Main worktree, or the repository itself when bare; `wt` runs here.
     pub main_path: YardPath,
     pub remotes: Vec<Remote>,
+}
+
+/// A repository on one machine.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct ProjectKey {
+    pub host: Option<String>,
+    pub repo: RepoKey,
+}
+
+impl fmt::Display for ProjectKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.host {
+            Some(host) => write!(f, "{host}:{}", self.repo),
+            None => write!(f, "{}", self.repo),
+        }
+    }
+}
+
+impl Project {
+    pub fn key(&self) -> ProjectKey {
+        ProjectKey {
+            host: self.host.clone(),
+            repo: self.repo.clone(),
+        }
+    }
+
+    /// What clones of one upstream share on every host. A project without
+    /// a remote URL is only itself.
+    pub fn identity(&self) -> String {
+        remote::identity(&self.remotes).unwrap_or_else(|| self.key().to_string())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -97,6 +133,7 @@ pub fn list_project(
         .collect();
     base.extend(config.protected_branches.iter().cloned());
     let project = Project {
+        host: None,
         repo: inventory.repo.clone(),
         label: inventory.label.clone(),
         main_path: YardPath::new(&inventory.main_path),
@@ -215,9 +252,9 @@ pub fn split_remote<'a>(name: &'a str, remotes: &'a [Remote]) -> Option<(&'a str
         .max_by_key(|(remote, _)| remote.len())
 }
 
-/// The project a worktree path belongs to, for pick history keys.
-pub fn history_key(repo: &Path, target: &Target) -> String {
-    format!("{}::{}", repo.display(), target.key())
+/// Identity of a target across runs, for the pick history.
+pub fn history_key(project: &Project, target: &Target) -> String {
+    format!("{}::{}", project.key(), target.key())
 }
 
 #[cfg(test)]

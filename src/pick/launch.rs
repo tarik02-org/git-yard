@@ -2,7 +2,7 @@
 //! to the worktree, creating it if needed; the result is then handed to the
 //! shell, tmux or a command.
 
-use std::io;
+use std::io::{self, IsTerminal};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -22,7 +22,8 @@ use super::tmux;
 
 static NEXT_FETCH: AtomicU64 = AtomicU64::new(0);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case")]
 pub enum Action {
     Open,
     /// A new branch named `name` based on the target.
@@ -342,7 +343,49 @@ pub enum Handoff {
     /// One session per project, one window per worktree.
     Tmux,
     /// Replace the process with this command, placeholders filled in.
-    Command(Vec<String>),
+    Command {
+        command: Vec<String>,
+        /// The command talks to the user: its output goes to the terminal
+        /// even when ours is captured, as a shell helper does to `cd`.
+        terminal: bool,
+    },
+}
+
+/// How a target on `host` opens: with the named opener, else as the
+/// command line asked on this machine and in a shell on another.
+pub fn handoff_for(
+    config: &Pick,
+    requested: &Handoff,
+    opener: Option<&str>,
+    host: Option<&str>,
+) -> Result<Handoff> {
+    let command = match (opener, host) {
+        (None, None) => return Ok(requested.clone()),
+        (None, Some(_)) => config.remote_shell.clone(),
+        (Some(name), host) => {
+            let opener = config
+                .openers
+                .get(name)
+                .with_context(|| format!("no opener named {name}"))?;
+            let (command, place) = match host {
+                None => (&opener.local, "this machine"),
+                Some(_) => (&opener.remote, "another host"),
+            };
+            if command.is_empty() {
+                bail!("opener {name} has no command for a worktree on {place}");
+            }
+            command.clone()
+        }
+    };
+    Ok(Handoff::Command {
+        command,
+        terminal: true,
+    })
+}
+
+/// `text` as one word of a POSIX shell command.
+fn shell_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "'\\''"))
 }
 
 pub fn hand_off(handoff: &Handoff, project: &Project, switched: &Switched) -> Result<()> {
@@ -354,19 +397,29 @@ pub fn hand_off(handoff: &Handoff, project: &Project, switched: &Switched) -> Re
             out.write_all(b"\n")?;
             Ok(())
         }
-        Handoff::Command(command) => {
+        Handoff::Command { command, terminal } => {
+            let path = switched.path.to_string_lossy();
             let fill = |arg: &String| {
-                arg.replace("{path}", &switched.path.to_string_lossy())
+                arg.replace("{path:q}", &shell_quote(&path))
+                    .replace("{path}", &path)
                     .replace("{project}", &project.label)
                     .replace("{branch}", switched.branch.as_deref().unwrap_or(""))
+                    .replace("{host}", project.host.as_deref().unwrap_or(""))
             };
             let mut args = command.iter().map(fill);
             let program = args.next().context("empty command")?;
-            let error = Command::new(&program)
-                .args(args)
-                .current_dir(&switched.path)
-                .exec();
-            Err(error).with_context(|| format!("running {program}"))
+            let mut command = Command::new(&program);
+            command.args(args);
+            if project.host.is_none() {
+                command.current_dir(&switched.path);
+            }
+            if *terminal
+                && !io::stdout().is_terminal()
+                && let Ok(tty) = std::fs::OpenOptions::new().write(true).open("/dev/tty")
+            {
+                command.stdout(tty);
+            }
+            Err(command.exec()).with_context(|| format!("running {program}"))
         }
         Handoff::Tmux => tmux::open(project, switched),
     }
@@ -418,6 +471,28 @@ mod tests {
         );
         let both = |name: &str| Ok(["fix", "up-fix"].contains(&name));
         assert!(local_name_for_remote("up", "fix", both).is_err());
+    }
+
+    #[test]
+    fn openers_pick_the_command_for_where_the_worktree_is() {
+        let mut config = Pick::default();
+        config.openers.insert(
+            "code".into(),
+            crate::core::config::Opener {
+                local: vec!["code".into(), "{path}".into()],
+                remote: vec![],
+            },
+        );
+        let local = handoff_for(&config, &Handoff::Print, Some("code"), None).unwrap();
+        assert!(matches!(local, Handoff::Command { command, .. } if command[0] == "code"));
+        assert!(handoff_for(&config, &Handoff::Print, Some("code"), Some("box")).is_err());
+        assert!(handoff_for(&config, &Handoff::Print, Some("vim"), None).is_err());
+
+        let unchanged = handoff_for(&config, &Handoff::Tmux, None, None).unwrap();
+        assert_eq!(unchanged, Handoff::Tmux);
+        let shell = handoff_for(&config, &Handoff::Tmux, None, Some("box")).unwrap();
+        assert!(matches!(shell, Handoff::Command { command, .. } if command[0] == "ssh"));
+        assert_eq!(shell_quote("a'b c"), r"'a'\''b c'");
     }
 
     #[test]

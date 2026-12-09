@@ -40,10 +40,20 @@ impl Forge {
     }
 }
 
-/// The forge a remote URL points at, judged by its host name.
-pub fn forge(remote: &str, url: &str) -> Option<Forge> {
+/// Lowercased host and path of a remote URL, without slashes around the
+/// path or a `.git` suffix.
+fn host_and_path(url: &str) -> Option<(String, String)> {
     let parsed = gix::url::parse(gix::bstr::BStr::new(url)).ok()?;
     let host = parsed.host()?.to_lowercase();
+    let path = String::from_utf8(parsed.path.to_vec()).ok()?;
+    let path = path.trim_matches('/');
+    let path = path.strip_suffix(".git").unwrap_or(path);
+    (!path.is_empty()).then(|| (host, path.to_owned()))
+}
+
+/// The forge a remote URL points at, judged by its host name.
+pub fn forge(remote: &str, url: &str) -> Option<Forge> {
+    let (host, path) = host_and_path(url)?;
     let kind = if host.contains("github") {
         ForgeKind::GitHub
     } else if host.contains("gitlab") {
@@ -51,9 +61,6 @@ pub fn forge(remote: &str, url: &str) -> Option<Forge> {
     } else {
         return None;
     };
-    let path = String::from_utf8(parsed.path.to_vec()).ok()?;
-    let path = path.trim_matches('/');
-    let path = path.strip_suffix(".git").unwrap_or(path);
     let (owner, name) = path.rsplit_once('/')?;
     if owner.is_empty() || name.is_empty() {
         return None;
@@ -65,6 +72,17 @@ pub fn forge(remote: &str, url: &str) -> Option<Forge> {
         host,
         owner: owner.to_owned(),
         name: name.to_owned(),
+    })
+}
+
+/// `host/path` of the upstream every clone of a project shares, whatever
+/// the URL style: `origin` first, then other remotes by name.
+pub fn identity(remotes: &[Remote]) -> Option<String> {
+    let mut ordered: Vec<&Remote> = remotes.iter().collect();
+    ordered.sort_by_key(|remote| (remote.name != "origin", remote.name.clone()));
+    ordered.into_iter().find_map(|remote| {
+        let (host, path) = host_and_path(remote.url.as_deref()?)?;
+        Some(format!("{host}/{path}"))
     })
 }
 
@@ -111,5 +129,19 @@ mod tests {
             },
         ];
         assert_eq!(project_forge(&remotes).unwrap().owner, "org");
+    }
+
+    #[test]
+    fn clones_share_an_identity_across_url_styles() {
+        let remote = |url: &str| {
+            [Remote {
+                name: "origin".into(),
+                url: Some(url.into()),
+            }]
+        };
+        let ssh = identity(&remote("git@GitHub.com:org/r.git"));
+        assert_eq!(ssh.as_deref(), Some("github.com/org/r"));
+        assert_eq!(identity(&remote("https://github.com/org/r/")), ssh);
+        assert_eq!(identity(&remote("/work/project")), None);
     }
 }

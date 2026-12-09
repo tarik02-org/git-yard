@@ -6,6 +6,7 @@ mod list;
 mod output;
 mod pick;
 mod remove;
+mod serve;
 
 use std::path::PathBuf;
 use std::process::ExitCode;
@@ -79,13 +80,25 @@ enum Command {
         #[arg(long, conflicts_with = "command")]
         tmux: bool,
         /// Print the selection as JSON instead of switching to it.
-        #[arg(long, conflicts_with_all = ["tmux", "command"])]
+        #[arg(long, conflicts_with_all = ["tmux", "command", "open"])]
         json: bool,
+        /// Open with this opener from `pick.openers` unless another is
+        /// chosen in the picker.
+        #[arg(long, conflicts_with_all = ["tmux", "command"])]
+        open: Option<String>,
+        /// Open the only row the search leaves as soon as it is the only
+        /// one, and clone the project a link names if no machine has it:
+        /// `git-yard pick -1 --open code <link to a merge request>`.
+        #[arg(short = '1', long)]
+        select_1: bool,
         /// Command to run in the worktree instead of printing its path;
         /// `{path}`, `{project}` and `{branch}` are replaced.
         #[arg(last = true)]
         command: Vec<String>,
     },
+    /// Serve this machine's projects to a picker on another one, over
+    /// stdin and stdout. Started through SSH for each of `pick.hosts`.
+    Serve,
 }
 
 /// What every command shares.
@@ -201,14 +214,19 @@ fn dispatch(cli: Cli) -> Result<ExitCode> {
             query,
             tmux,
             json,
+            open,
+            select_1,
             command,
         } => pick::run(
             &Session::new(config, cli.no_cache, &[])?,
             query.join(" "),
             tmux,
             json,
+            open,
+            select_1,
             command,
         ),
+        Command::Serve => serve::run(&Session::new(config, cli.no_cache, &[])?),
     }
 }
 
