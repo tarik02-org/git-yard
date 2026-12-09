@@ -70,6 +70,39 @@
         }
       );
 
+      # `nix run .#playground` starts a shell in a throwaway world with a
+      # fake forge and a second machine; `nix run .#record -- TAPE` records
+      # a VHS tape in a fresh one. See playground/README.md.
+      apps = forAllSystems (
+        pkgs:
+        let
+          gitYard = self.packages.${pkgs.stdenv.hostPlatform.system}.default;
+          script =
+            name: file: extra:
+            pkgs.writeShellApplication {
+              inherit name;
+              runtimeInputs = [
+                pkgs.bashInteractive
+                pkgs.coreutils
+                pkgs.git
+              ]
+              ++ extra;
+              text = ''
+                export GIT_YARD_BIN="''${GIT_YARD_BIN:-${nixpkgs.lib.getExe gitYard}}"
+                exec ${./playground}/${file} "$@"
+              '';
+            };
+          app = program: {
+            type = "app";
+            program = nixpkgs.lib.getExe program;
+          };
+        in
+        {
+          playground = app (script "git-yard-playground" "playground.sh" [ ]);
+          record = app (script "git-yard-record" "record.sh" [ pkgs.vhs ]);
+        }
+      );
+
       homeManagerModules.default = import ./nix/home-manager.nix self;
       homeManagerModules.git-yard = self.homeManagerModules.default;
 
